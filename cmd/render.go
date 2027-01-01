@@ -20,6 +20,7 @@ import (
 	"embed"
 	"fmt"
 	"html/template"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -35,6 +36,7 @@ import (
 	"github.com/RaphaelPour/blogctl/internal/metadata"
 
 	"github.com/gomarkdown/markdown"
+	"github.com/gomarkdown/markdown/ast"
 	"github.com/gomarkdown/markdown/parser"
 	"github.com/gorilla/feeds"
 	"github.com/spf13/cobra"
@@ -146,21 +148,9 @@ var renderCmd = &cobra.Command{
 				return fmt.Errorf("Error reading post content %s: %s", postPath, err)
 			}
 
-			rendered := markdown.ToHTML(
-				content, parser.NewWithExtensions(parser.CommonExtensions|parser.Footnotes),
-				highlighter.GetRenderer(),
-			)
-
-			/* replace all IMAGE(<filename>) with valid path to filename */
-			re := regexp.MustCompile(`IMAGE\(([\w\.]+)\)`)
-			renderedStr := re.ReplaceAllString(string(rendered), fmt.Sprintf(`<img src="%s_$1"/>`, slugTitle))
-
-			for _, file := range re.FindAllStringSubmatch(string(rendered), -1) {
-				src := filepath.Join(BlogPath, fmt.Sprintf("%s/%s", slugTitle, file[1]))
-				dst := filepath.Join(OutPath, fmt.Sprintf("%s_%s", slugTitle, file[1]))
-				if err := common.CopyFile(src, dst); err != nil {
-					return fmt.Errorf("error copying '%s' to '%s': %w", src, dst, err)
-				}
+			renderedStr, err := renderPostFiles(content, postPath, OutPath, slugTitle)
+			if err != nil {
+				return err
 			}
 
 			postFileName := fmt.Sprintf(
@@ -328,6 +318,58 @@ var renderCmd = &cobra.Command{
 
 		return nil
 	},
+}
+
+var postFile = regexp.MustCompile(`IMAGE\(([\w.]+)\)|ATTACHMENT\((\w[\w.-]*)\)`)
+
+// Only expand filenames in prose. Code examples and link text are not downloads.
+func renderPostFiles(content []byte, postPath, outPath, slug string) (string, error) {
+	renderer := highlighter.GetRenderer()
+	highlight := renderer.Opts.RenderNodeHook
+	var copyErr error
+	renderer.Opts.RenderNodeHook = func(w io.Writer, node ast.Node, entering bool) (ast.WalkStatus, bool) {
+		text, ok := node.(*ast.Text)
+		if !ok {
+			return highlight(w, node, entering)
+		}
+		matches := postFile.FindAllSubmatchIndex(text.Literal, -1)
+		if len(matches) == 0 {
+			return ast.GoToNext, false
+		}
+		for parent := node.GetParent(); parent != nil; parent = parent.GetParent() {
+			switch parent.(type) {
+			case *ast.Link, *ast.Image:
+				return ast.GoToNext, false
+			}
+		}
+		part := *text
+		start := 0
+		for _, match := range matches {
+			part.Literal = text.Literal[start:match[0]]
+			renderer.Text(w, &part)
+			var name, markup string
+			if match[2] >= 0 {
+				name = string(text.Literal[match[2]:match[3]])
+				markup = fmt.Sprintf(`<img src="%s_%s"/>`, slug, name)
+			} else {
+				name = string(text.Literal[match[4]:match[5]])
+				markup = fmt.Sprintf(`<a href="%s_%s" download>%s</a>`, slug, name, name)
+			}
+			src := filepath.Join(postPath, name)
+			dst := filepath.Join(outPath, slug+"_"+name)
+			if err := common.CopyFile(src, dst); err != nil {
+				copyErr = fmt.Errorf("error copying '%s' to '%s': %w", src, dst, err)
+				return ast.Terminate, true
+			}
+			io.WriteString(w, markup)
+			start = match[1]
+		}
+		part.Literal = text.Literal[start:]
+		renderer.Text(w, &part)
+		return ast.GoToNext, true
+	}
+	rendered := markdown.ToHTML(content, parser.NewWithExtensions(parser.CommonExtensions|parser.Footnotes), renderer)
+	return string(rendered), copyErr
 }
 
 const (
